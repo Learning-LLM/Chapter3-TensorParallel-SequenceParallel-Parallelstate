@@ -18,7 +18,7 @@ import torch.nn as nn
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """For ``x = [x1 x2 x3 x4]`` along the last dim, return ``[-x3 -x4 x1 x2]``.
+    """For ``x = [x1 | x2]`` along the last dim, return ``[-x2 | x1]``.
 
     Combined with ``x * cos + rotate_half(x) * sin`` this implements the
     2-D rotation applied to every (x[i], x[i + d/2]) feature pair.

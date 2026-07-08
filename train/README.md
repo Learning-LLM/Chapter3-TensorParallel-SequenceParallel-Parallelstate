@@ -1,17 +1,24 @@
-# Training (V2 — DDP)
+# Training (V3 — TP + DP + optional SP)
 
-Same data pipeline and optimizer as chapter 1; the trainer now uses
-**DistributedDataParallel** so the same script runs on 1 GPU or N GPUs
-across one or more nodes.
+Same dataset and optimizer as chapters 1–2. The trainer uses **manual gradient
+sync over the data-parallel group** instead of `DistributedDataParallel`, which
+is incompatible with tensor-parallel parameter shards.
 
 ## Layout
 
 | File | What it contains |
 | --- | --- |
-| `dataset.py` | `PackedTextDataset` — downloads wikitext-2, tokenizes, packs into fixed-length chunks. |
-| `distributed.py` | Helpers around `torch.distributed` (setup, ranks, all-reduce, cleanup). |
-| `trainer.py` | `train()` — AdamW + warmup/cosine + grad clipping + AMP + DDP + checkpointing. |
-| `train.py` | Argparse entry point that wires dataset → model → trainer. |
+| `dataset.py` | `PackedTextDataset` — wikitext-2 packed into fixed-length chunks |
+| `distributed.py` | Process-group setup, model-parallel init, `sync_gradients()` |
+| `trainer.py` | AdamW training loop with DP sampler and TP-aware grad sync |
+| `train.py` | CLI entry point |
+
+## Constraints
+
+- `world_size` must be divisible by `--tensor-model-parallel-size`.
+- `d_model`, `num_heads`, and `d_ff` must be divisible by the TP size.
+- `--sequence-parallel` requires `--tensor-model-parallel-size > 1`.
+- `seq_len` must be divisible by the TP size when sequence parallel is on.
 
 ## Run locally (single process)
 
@@ -20,42 +27,36 @@ pip install -r requirements.txt
 python -m train.train --num-steps 200 --batch-size 8 --seq-len 256
 ```
 
-## Run on 1 node × 8 GPUs
+## Run on 1 node × 8 GPUs (TP=2, DP=4)
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m train.train \
+    --tensor-model-parallel-size 2 \
     --num-steps 1000 --batch-size 8 --seq-len 256
 ```
 
-Per-rank batch size stays at `--batch-size`. **Global batch** =
-`batch-size × world_size` (so the above is a global batch of 64).
-Adjust `--learning-rate` if you change the world size and want to keep
-the effective learning rate the same per token.
+Per-rank batch size is `--batch-size`. **Global batch** =
+`batch_size × data_parallel_size` (8 × 4 = 32 in the example above).
 
-## Run on N nodes × G GPUs
+## Run with sequence parallelism
 
 ```bash
-torchrun \
-    --nnodes=$NNODES --node_rank=$NODE_RANK \
-    --nproc_per_node=$GPUS_PER_NODE \
-    --rdzv_id=$JOB_ID --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 \
-    -m train.train --num-steps 1000 --batch-size 8 --seq-len 256
+torchrun --standalone --nproc_per_node=8 -m train.train \
+    --tensor-model-parallel-size 2 --sequence-parallel \
+    --num-steps 1000 --batch-size 8 --seq-len 256
 ```
-
-Run the same command on each node with the appropriate `$NODE_RANK`.
 
 ## Run on cw-dfw via cog
 
 ```bash
 cog submit \
-  --repo /Users/shanmugamr/learning/Chapter2-DataParallel-RoPE \
+  --repo /Users/shanmugamr/learning/Chapter3-TensorParallel,SequenceParallel,Parallelstate \
   --cluster-name cw-dfw \
-  --run-name transformer-v2-ddp \
-  --command 'pip install -r requirements.txt && torchrun --standalone --nproc_per_node=8 -m train.train --num-steps 1000 --batch-size 8' \
+  --run-name transformer-v3-tp-sp \
+  --command 'pip install -r requirements.txt && torchrun --standalone --nproc_per_node=8 -m train.train --tensor-model-parallel-size 2 --sequence-parallel --num-steps 1000 --batch-size 8 --seq-len 256' \
   --gpus 8 \
   --time 01:00:00 \
   --partition interactive
 ```
 
-Checkpoints land in `./checkpoints/` under the cog run root. Only rank
-0 writes them.
+Checkpoints land in `./checkpoints/`. Only global rank 0 writes them.

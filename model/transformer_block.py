@@ -1,14 +1,11 @@
-"""A single pre-norm transformer block: attention + MLP with residuals.
-
-The block threads RoPE ``cos``/``sin`` tables through to attention; the
-MLP is unchanged from chapter 1.
-"""
+"""A single pre-norm transformer block with TP and optional sequence parallelism."""
 
 import torch
 import torch.nn as nn
 
 from .attention import MultiHeadAttention
 from .mlp import MLP
+from .tp_layers import SequenceParallelLayerNorm
 
 
 class TransformerBlock(nn.Module):
@@ -20,9 +17,9 @@ class TransformerBlock(nn.Module):
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
-        self.norm1 = nn.LayerNorm(d_model)
+        self.norm1 = SequenceParallelLayerNorm(d_model)
         self.attn = MultiHeadAttention(d_model, num_heads, dropout=dropout)
-        self.norm2 = nn.LayerNorm(d_model)
+        self.norm2 = SequenceParallelLayerNorm(d_model)
         self.mlp = MLP(d_model, d_ff, dropout=dropout)
 
     def forward(

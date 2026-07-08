@@ -1,21 +1,18 @@
-"""Decoder-only transformer language model (V2: RoPE).
+"""Decoder-only transformer with RoPE, tensor parallelism, and sequence parallelism."""
 
-The differences vs. chapter 1:
-
-* The learned absolute positional embedding is gone. Positions are
-  injected by RoPE inside attention (see ``model/rotary_embedding.py``
-  and ``model/attention.py``).
-* One ``RotaryEmbedding`` lives on the top-level ``Transformer`` and its
-  ``cos``/``sin`` tables are passed through each block on every forward
-  pass. This keeps the lookup tables in a single ``register_buffer`` and
-  avoids per-layer duplication.
-"""
+from __future__ import annotations
 
 import torch
 import torch.nn as nn
 
+from . import parallel_state as mpu
 from .config import TransformerConfig
+from .mappings import (
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 from .rotary_embedding import RotaryEmbedding
+from .tp_layers import ColumnParallelLinear, SequenceParallelLayerNorm
 from .transformer_block import TransformerBlock
 
 
@@ -45,11 +42,13 @@ class Transformer(nn.Module):
                 for _ in range(config.num_layers)
             ]
         )
-        self.final_norm = nn.LayerNorm(config.d_model)
-        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
-
-        # Weight tying between input embeddings and output projection.
-        self.lm_head.weight = self.token_embedding.weight
+        self.final_norm = SequenceParallelLayerNorm(config.d_model)
+        self.lm_head = ColumnParallelLinear(
+            config.d_model,
+            config.vocab_size,
+            bias=False,
+            gather_output=True,
+        )
 
         self.apply(self._init_weights)
 
@@ -63,37 +62,32 @@ class Transformer(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def _causal_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
-        # Additive mask: 0 for allowed, -inf for masked positions.
         mask = torch.full((seq_len, seq_len), float("-inf"), device=device)
         mask = torch.triu(mask, diagonal=1)
-        return mask.unsqueeze(0).unsqueeze(0)  # (1, 1, seq_len, seq_len)
+        return mask.unsqueeze(0).unsqueeze(0)
+
+    def _maybe_shard_sequence(self, x: torch.Tensor) -> torch.Tensor:
+        if self.config.sequence_parallel_enabled:
+            # Replicated embedding output — split, do not sum across TP ranks.
+            return scatter_to_sequence_parallel_region(x)
+        return x
 
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run the transformer.
-
-        Args:
-            input_ids: Integer tensor of shape (batch, seq_len).
-            attention_mask: Optional 0/1 tensor of shape (batch, seq_len)
-                where 1 indicates a real token and 0 indicates padding.
-
-        Returns:
-            Logits of shape (batch, seq_len, vocab_size).
-        """
         batch, seq_len = input_ids.shape
         device = input_ids.device
 
         x = self.token_embedding(input_ids)
         x = self.embed_dropout(x)
+        x = self._maybe_shard_sequence(x)
 
         cos, sin = self.rotary(seq_len)
 
         attn_mask = self._causal_mask(seq_len, device)
         if attention_mask is not None:
-            # (batch, 1, 1, seq_len): mask out padding keys.
             key_padding = (1.0 - attention_mask.float()).unsqueeze(1).unsqueeze(2)
             key_padding = key_padding.masked_fill(key_padding.bool(), float("-inf"))
             attn_mask = attn_mask + key_padding
@@ -102,6 +96,8 @@ class Transformer(nn.Module):
             x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
 
         x = self.final_norm(x)
+        if self.config.sequence_parallel_enabled:
+            x = gather_from_sequence_parallel_region(x)
         logits = self.lm_head(x)
         return logits
 
@@ -113,7 +109,7 @@ class Transformer(nn.Module):
         temperature: float = 1.0,
         top_k: int | None = None,
     ) -> torch.Tensor:
-        """Greedy / top-k sampling for quick sanity checks."""
+        """Greedy / top-k sampling (single-process or TP rank 0 with gathered logits)."""
         self.eval()
         for _ in range(max_new_tokens):
             ids = input_ids[:, -self.config.max_seq_len :]
@@ -131,3 +127,11 @@ class Transformer(nn.Module):
         if non_embedding:
             n -= self.token_embedding.weight.numel()
         return n
+
+    def parameters_for_sequence_parallel_allreduce(self):
+        """Replicated params (LayerNorm) need a TP all-reduce when SP is on."""
+        for module in self.modules():
+            if isinstance(module, SequenceParallelLayerNorm):
+                for param in module.parameters():
+                    if param.requires_grad:
+                        yield param

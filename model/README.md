@@ -1,34 +1,36 @@
-# Transformer (V2 — RoPE)
+# Transformer (V3 — Tensor Parallel + Sequence Parallel)
 
-Decoder-only transformer with **rotary positional embeddings** instead
-of the learned absolute embedding used in chapter 1. Everything else in
-the architecture is unchanged.
+Decoder-only transformer from chapters 1–2, extended with **Megatron-style
+tensor parallelism** and optional **sequence parallelism**. Process groups
+live in ``parallel_state.py`` (adapted from Megatron-LM).
 
 ## Layout
 
 | File | What it contains |
 | --- | --- |
-| `config.py` | `TransformerConfig` dataclass with all hyperparameters (now includes `rope_theta`). |
-| `rotary_embedding.py` | `RotaryEmbedding` (cached `cos`/`sin` tables) and `apply_rotary_emb` helper. |
-| `attention.py` | Multi-head attention; applies RoPE to Q and K before the score matmul. |
-| `mlp.py` | Two-layer position-wise feed-forward network (GELU). |
-| `transformer_block.py` | One pre-norm block: attention + MLP + residuals, threads `cos`/`sin` through. |
-| `transformer.py` | Full model: token embeddings → N blocks → LM head (weight-tied). |
-| `example.py` | Tiny forward + generate sanity check. |
+| `parallel_state.py` | TP / DP process groups and rank helpers |
+| `mappings.py` | Autograd-aware collectives (scatter, gather, reduce-scatter) |
+| `tp_layers.py` | `ColumnParallelLinear`, `RowParallelLinear`, `SequenceParallelLayerNorm` |
+| `config.py` | `TransformerConfig` (+ `tensor_model_parallel_size`, `sequence_parallel`) |
+| `rotary_embedding.py` | RoPE (unchanged from chapter 2) |
+| `attention.py` | TP-sharded Q/K/V projections + gather/scatter around attention when SP is on |
+| `mlp.py` | Column-parallel fc1, row-parallel fc2 |
+| `transformer_block.py` | Pre-norm block using the layers above |
+| `transformer.py` | Full model; sequence shard after embedding when SP is enabled |
+| `example.py` | Single-process forward sanity check |
 
 ## Architecture notes
 
-- **RoPE** is applied to Q and K after the head split, so each
-  attention head sees position-rotated queries and keys. The dot
-  product `q · k` then depends on the relative offset between the two
-  positions, not their absolute indices.
-- **No additive positional embedding** on the residual stream.
-- **Pre-norm** residual structure (`y = x + sublayer(LN(x))`).
-- **Causal mask** and optional padding mask are built exactly as in
-  chapter 1.
-- **Weight tying** between the input token embedding and the LM head.
+- **Column parallel** splits the *output* dimension of linear layers across the
+  TP group. **Row parallel** splits the *input* dimension and all-reduces (or
+  reduce-scatters with SP) the output.
+- **Sequence parallel** keeps activations as ``(batch, seq/tp, hidden)`` inside
+  each block. Attention gathers the full sequence, computes, then
+  reduce-scatters the output — a teaching-friendly version of Megatron's SP.
+- **Data parallel** shards the batch across DP groups; gradients are manually
+  averaged over the DP group after each step (no `DDP` wrapper).
 
-See `../chapter2.md` for the why and the math.
+See `../chapter3.md` for the math and rank layout.
 
 ## Install & run
 

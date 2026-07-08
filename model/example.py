@@ -1,11 +1,12 @@
-"""Minimal forward + generate sanity check for the transformer.
+"""Sanity check for the TP transformer (single process).
 
-Run from the repository root:
+Run from the chapter root:
     python -m model.example
 """
 
 import torch
 
+from . import parallel_state as mpu
 from .config import TransformerConfig
 from .transformer import Transformer
 
@@ -21,9 +22,13 @@ def main() -> None:
         num_layers=2,
         d_ff=512,
         dropout=0.1,
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
     )
     model = Transformer(config)
     print(f"Model parameters: {model.num_parameters():,}")
+    print(f"TP world size: {mpu.get_tensor_model_parallel_world_size()}")
+    print(f"Sequence parallel: {mpu.sequence_parallel_is_enabled()}")
 
     batch, seq_len = 2, 16
     input_ids = torch.randint(1, config.vocab_size, (batch, seq_len))
@@ -34,7 +39,6 @@ def main() -> None:
 
     generated = model.generate(input_ids, max_new_tokens=8, top_k=10)
     print(f"Generated shape: {tuple(generated.shape)}")
-    print(f"Sample sequence: {generated[0].tolist()}")
 
 
 if __name__ == "__main__":

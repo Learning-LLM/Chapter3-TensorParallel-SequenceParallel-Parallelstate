@@ -1,1 +1,1 @@
-"""Multi-GPU training loop (DDP) for the V2 transformer (RoPE)."""
+"""Training package for chapter 3."""

@@ -1,4 +1,6 @@
-"""Multi-head scaled dot-product self-attention with rotary positional embeddings."""
+"""Multi-head self-attention with RoPE and Megatron-style tensor parallelism."""
+
+from __future__ import annotations
 
 import math
 
@@ -6,40 +8,56 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import parallel_state as mpu
+from .mappings import gather_from_sequence_parallel_region
+from .random import tensor_model_parallel_rng
 from .rotary_embedding import apply_rotary_emb
+from .tp_layers import ColumnParallelLinear, RowParallelLinear
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.0) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        *,
+        sequence_parallel: bool | None = None,
+    ) -> None:
         super().__init__()
-        if d_model % num_heads != 0:
-            raise ValueError(
-                f"d_model ({d_model}) must be divisible by num_heads ({num_heads})"
-            )
+        tp = mpu.get_tensor_model_parallel_world_size()
+        if d_model % tp != 0 or num_heads % tp != 0:
+            raise ValueError("d_model and num_heads must be divisible by TP world size")
 
         self.d_model = d_model
         self.num_heads = num_heads
+        self.num_heads_per_partition = num_heads // tp
         self.d_head = d_model // num_heads
+        self.sequence_parallel = (
+            mpu.sequence_parallel_is_enabled()
+            if sequence_parallel is None
+            else sequence_parallel
+        )
 
-        self.q_proj = nn.Linear(d_model, d_model, bias=True)
-        self.k_proj = nn.Linear(d_model, d_model, bias=True)
-        self.v_proj = nn.Linear(d_model, d_model, bias=True)
-        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+        self.q_proj = ColumnParallelLinear(d_model, d_model, bias=True)
+        self.k_proj = ColumnParallelLinear(d_model, d_model, bias=True)
+        self.v_proj = ColumnParallelLinear(d_model, d_model, bias=True)
+        self.out_proj = RowParallelLinear(
+            d_model, d_model, bias=True, input_is_parallel=True
+        )
 
         self.attn_dropout = nn.Dropout(dropout)
         self.resid_dropout = nn.Dropout(dropout)
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
-        # (batch, seq, d_model) -> (batch, num_heads, seq, d_head)
         batch, seq_len, _ = x.shape
-        x = x.view(batch, seq_len, self.num_heads, self.d_head)
+        x = x.view(batch, seq_len, self.num_heads_per_partition, self.d_head)
         return x.transpose(1, 2)
 
     def _merge_heads(self, x: torch.Tensor) -> torch.Tensor:
-        # (batch, num_heads, seq, d_head) -> (batch, seq, d_model)
         batch, _, seq_len, _ = x.shape
         x = x.transpose(1, 2).contiguous()
-        return x.view(batch, seq_len, self.d_model)
+        return x.view(batch, seq_len, self.num_heads_per_partition * self.d_head)
 
     def forward(
         self,
@@ -48,20 +66,10 @@ class MultiHeadAttention(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute multi-head self-attention with RoPE applied to Q and K.
+        """Self-attention on ``x`` of shape ``(batch, seq, d_model)`` or a sequence shard."""
+        if self.sequence_parallel:
+            x = gather_from_sequence_parallel_region(x)
 
-        Args:
-            x: Input tensor of shape (batch, seq_len, d_model).
-            cos: RoPE cosine table of shape (seq_len, d_head),
-                broadcastable to (1, 1, seq_len, d_head).
-            sin: RoPE sine table, same shape as ``cos``.
-            attn_mask: Optional additive mask broadcastable to
-                (batch, num_heads, seq_len, seq_len). Positions set to
-                ``-inf`` are masked out.
-
-        Returns:
-            Tensor of shape (batch, seq_len, d_model).
-        """
         q = self._split_heads(self.q_proj(x))
         k = self._split_heads(self.k_proj(x))
         v = self._split_heads(self.v_proj(x))
@@ -74,10 +82,15 @@ class MultiHeadAttention(nn.Module):
             scores = scores + attn_mask
 
         attn = F.softmax(scores, dim=-1)
-        attn = self.attn_dropout(attn)
+        # attn is over this rank's *own* heads (num_heads_per_partition), a
+        # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
+        # the full head set is i.i.d. rather than the same pattern on every rank.
+        with tensor_model_parallel_rng():
+            attn = self.attn_dropout(attn)
 
         context = torch.matmul(attn, v)
-        out = self._merge_heads(context)
-        out = self.out_proj(out)
+        out = self.out_proj(self._merge_heads(context))
+        # out_proj (row-parallel) all-reduces -> replicated output, so this
+        # dropout stays on the default RNG to stay identical across the TP group.
         out = self.resid_dropout(out)
         return out
